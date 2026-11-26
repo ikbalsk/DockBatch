@@ -1,6 +1,7 @@
 """Local HTML front end for Open Babel and AutoDock Vina 1.2."""
 import csv
 import json
+import io
 import math
 import os
 import random
@@ -9,6 +10,7 @@ import shutil
 import subprocess
 import tempfile
 import threading
+import time
 import uuid
 import zipfile
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -117,26 +119,88 @@ def run(folder, data, config, selected):
         SLOTS.release()
 
 
+def saved_rows(folder):
+    return [json.loads(path.read_text()) for path in sorted((folder / "checkpoints").glob("*.json"))]
+
+
+def score_line(row):
+    name = row["ligand"]
+    if name.startswith(("=", "+", "-", "@", "\t", "\r")):
+        name = "'" + name
+    return [name, row["file_id"], row["run"], row["seed"],
+            "failed" if row["error"] else "ok",
+            min(row["scores"]) if row["scores"] else "", row["error"]]
+
+
+SCORE_HEADER = ["ligand", "file_id", "run", "seed", "status", "best_kcal_mol", "detail"]
+
+
+def export_files(folder):
+    rows = saved_rows(folder)
+    paths = {"log/settings.json", "log/box.txt", "results/receptor.pdbqt"} if rows else set()
+    summary, poses = io.StringIO(), io.StringIO()
+    sw, pw = csv.writer(summary), csv.writer(poses)
+    sw.writerow(SCORE_HEADER)
+    pw.writerow(["ligand", "file_id", "run", "seed", "pose", "affinity_kcal_mol", "status"])
+    for row in rows:
+        line = score_line(row)
+        sw.writerow(line)
+        if row["error"]:
+            pw.writerow(line[:4] + ["", "", "failed"])
+        for n, score in enumerate(row["scores"], 1):
+            pw.writerow(line[:4] + [n, score, "ok"])
+        label = row["file_id"]
+        stem = f"{label}_run{row['run']}"
+        paths.update(["log/" + stem + ".txt", "log/" + label + "_preparation.txt"])
+        if row["scores"]:
+            paths.add("results/" + stem + "_out.pdbqt")
+        if (folder / "results" / (label + ".mol2")).is_file():
+            paths.add("results/" + label + ".mol2")
+    tables = {"log/scores.csv": summary.getvalue(), "log/affinities.csv": poses.getvalue()}
+    return len(rows), sorted(paths), tables
+
+
+def partial_archive(folder, destination):
+    done, paths, tables = export_files(folder)
+    if not done:
+        raise ValueError("No completed runs yet.")
+    with zipfile.ZipFile(destination, "w", zipfile.ZIP_DEFLATED) as archive:
+        for path in paths:
+            archive.write(folder / path, path)
+        for path, content in tables.items():
+            archive.writestr(path, content)
+
+
 def batch(folder, data, config, selected):
+    repeats = data.get("repeats", 3)
+    started = time.monotonic()
     log, results = folder / "log", folder / "results"
-    log.mkdir()
-    results.mkdir()
+    log.mkdir(exist_ok=True)
+    results.mkdir(exist_ok=True)
+    checkpoints = folder / "checkpoints"
+    checkpoints.mkdir(exist_ok=True)
     receptor = results / "receptor.pdbqt"
-    receptor.write_text(data["receptor"], encoding="utf8")
-    (log / "box.txt").write_text("".join(f"{k} = {v}\n" for k,v in config.items()))
-    versions = [subprocess.check_output(cmd, text=True).strip()
-                for cmd in (["vina", "--version"], ["obabel", "-V"])]
-    (log / "settings.json").write_text(json.dumps(dict(versions=versions, residues=selected,
-        target=data["target"], grid=config, exhaustiveness=8, num_modes=9, cpu=1,
-        padding_per_face_A=5, minimum_axis_A=20), indent=2))
-    total = 3 * len(data["ligands"])
-    seeds = iter(random.SystemRandom().sample(range(1, 2147483647), total))
-    done = failures = 0
-    rows = []
+    if not (log / "settings.json").exists():
+        receptor.write_text(data["receptor"], encoding="utf8")
+        (log / "box.txt").write_text("".join(f"{k} = {v}\n" for k,v in config.items()))
+        versions = [subprocess.check_output(cmd, text=True).strip()
+                    for cmd in (["vina", "--version"], ["obabel", "-V"])]
+        (log / "settings.json").write_text(json.dumps(dict(versions=versions, residues=selected,
+            target=data["target"], grid=config, repeats=repeats, exhaustiveness=8, num_modes=9, cpu=1,
+            padding_per_face_A=5, minimum_axis_A=20), indent=2))
+    total = repeats * len(data["ligands"])
+    seeds = data["seeds"]
+    rows = saved_rows(folder)
+    done = initial_done = len(rows)
+    failures = sum(bool(row["error"]) for row in rows)
     with (log / "scores.csv").open("w", newline="", encoding="utf8") as sheet:
         writer = csv.writer(sheet)
-        writer.writerow(["ligand", "file_id", "run", "seed", "status", "best_kcal_mol", "detail"])
+        writer.writerow(SCORE_HEADER)
+        writer.writerows(score_line(row) for row in rows)
+        sheet.flush()
         for i, ligand in enumerate(data["ligands"], 1):
+            if i * repeats <= initial_done:
+                continue
             name = ligand["name"]
             label = f"{i:04d}_" + re.sub(r"[^a-zA-Z0-9_-]", "_", Path(name).stem)[:64]
             if "record" in ligand:
@@ -147,25 +211,39 @@ def batch(folder, data, config, selected):
                 prep = log / (label + "_preparation.txt")
                 error = ""
                 try:
-                    prepare_mol2(ligand, work, prep, results, label)
-                    command(["obabel", "-imol2", "ligand.mol2", "-opdbqt", "-O", "ligand.pdbqt",
-                             "-h", "--partialcharge", "gasteiger"], work, prep)
-                    prepared = (work / "ligand.pdbqt").read_text()
-                    if "ROOT" not in prepared or "TORSDOF" not in prepared or not any(
-                            l.startswith(("ATOM  ", "HETATM")) for l in prepared.splitlines()):
-                        raise ValueError("Open Babel did not produce a flexible ligand PDBQT.")
+                    stored = folder / "prepared" / (label + ".pdbqt")
+                    if stored.exists():
+                        shutil.copyfile(stored, work / "ligand.pdbqt")
+                    else:
+                        prepare_mol2(ligand, work, prep, results, label)
+                        command(["obabel", "-imol2", "ligand.mol2", "-opdbqt", "-O", "ligand.pdbqt",
+                                 "-h", "--partialcharge", "gasteiger"], work, prep)
+                        prepared = (work / "ligand.pdbqt").read_text()
+                        if "ROOT" not in prepared or "TORSDOF" not in prepared or not any(
+                                l.startswith(("ATOM  ", "HETATM")) for l in prepared.splitlines()):
+                            raise ValueError("Open Babel did not produce a flexible ligand PDBQT.")
+                        stored.parent.mkdir(exist_ok=True)
+                        shutil.copyfile(work / "ligand.pdbqt", stored.with_suffix(".tmp"))
+                        stored.with_suffix(".tmp").replace(stored)
                 except (ValueError, OSError, subprocess.TimeoutExpired) as exc:
                     error = str(exc)
                     with prep.open("a") as f:
                         print(error, file=f)
-                for run_id in range(1, 4):
-                    seed = next(seeds)
+                for run_id in range(1, repeats + 1):
+                    ordinal = (i - 1) * repeats + run_id
+                    if ordinal <= initial_done:
+                        continue
+                    seed = seeds[ordinal - 1]
                     stem = f"{label}_run{run_id}"
                     runlog = log / (stem + ".txt")
                     out = work / (stem + "_out.pdbqt")
                     scores = []
                     message, score = error, ""
-                    status(folder, state="running", message=f"{name} · run {run_id} of 3", done=done, total=total)
+                    eta = None
+                    if done > max(failures, initial_done):
+                        eta = round((time.monotonic() - started) * (total - done) / (done - initial_done))
+                    status(folder, state="running", message=f"{name} · run {run_id} of {repeats}",
+                           repeats=repeats, done=done, total=total, eta_seconds=eta)
                     if not error:
                         try:
                             command(["vina", "--receptor", str(receptor), "--ligand", "ligand.pdbqt",
@@ -184,11 +262,17 @@ def batch(folder, data, config, selected):
                         with runlog.open("a") as f:
                             print(message, file=f)
                         failures += 1
-                    writer.writerow([safe_name, label, run_id, seed, "failed" if message else "ok", score, message])
+
                     rows.append(dict(ligand=name, file_id=label, run=run_id, seed=seed,
                                      scores=[] if message else scores, error=message))
+                    part = checkpoints / f"{ordinal:012}.tmp"
+                    part.write_text(json.dumps(rows[-1]))
+                    part.replace(part.with_suffix(".json"))
+                    writer.writerow(score_line(rows[-1]))
                     done += 1
                     sheet.flush()
+                    status(folder, state="running", message=f"Saved {done} of {total} runs",
+                           repeats=repeats, done=done, total=total, eta_seconds=eta)
     with (log / "affinities.csv").open("w", newline="", encoding="utf8") as handle:
         writer = csv.writer(handle)
         writer.writerow(["ligand", "file_id", "run", "seed", "pose", "affinity_kcal_mol", "status"])
@@ -202,12 +286,13 @@ def batch(folder, data, config, selected):
             for pose, affinity in enumerate(row["scores"], 1):
                 writer.writerow(prefix + [pose, affinity, "ok"])
     (folder / "affinities.json").write_text(json.dumps(rows))
-    with zipfile.ZipFile(folder / "batch.zip", "w", zipfile.ZIP_DEFLATED) as archive:
+    with zipfile.ZipFile(folder / "batch.tmp", "w", zipfile.ZIP_DEFLATED) as archive:
         for directory in (log, results):
             for item in sorted(directory.iterdir()):
                 archive.write(item, item.relative_to(folder))
+    (folder / "batch.tmp").replace(folder / "batch.zip")
     status(folder, state="finished", message=f"{done-failures} of {total} runs produced scored poses.",
-           done=done, total=total, failures=failures)
+           repeats=repeats, done=done, total=total, failures=failures)
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -221,6 +306,49 @@ class Handler(BaseHTTPRequestHandler):
 
     def do_GET(self):
         path = urlsplit(self.path).path
+        manifest = re.fullmatch(r"/jobs/([0-9a-f]{32})/exports", path)
+        if manifest:
+            folder = ROOT / manifest[1]
+            if not (folder / "state.json").is_file():
+                return self.send_error(404)
+            done, paths, tables = export_files(folder)
+            if (folder / "batch.zip").is_file():
+                # Also support batches completed with older versions.
+                paths = sorted(str(p.relative_to(folder)) for group in ("log", "results")
+                               for p in (folder / group).iterdir() if p.is_file())
+                done = json.loads((folder / "state.json").read_text()).get("done", done)
+                tables = {}
+            files = [{"path": name, "revision": str((folder / name).stat().st_mtime_ns)}
+                     for name in paths if (folder / name).is_file()]
+            return self.reply(200, dict(done=done, files=files, tables=tables))
+        exported = re.fullmatch(r"/jobs/([0-9a-f]{32})/files/(log|results)/([A-Za-z0-9_-]+\.(?:json|csv|txt|mol2|pdbqt))", path)
+        if exported:
+            file = ROOT / exported[1] / exported[2] / exported[3]
+            if not file.is_file():
+                return self.send_error(404)
+            self.send_response(200)
+            self.send_header("Content-Type", "application/octet-stream")
+            self.send_header("Content-Length", str(file.stat().st_size))
+            self.send_header("Cache-Control", "no-store")
+            self.end_headers()
+            with file.open("rb") as stream:
+                shutil.copyfileobj(stream, self.wfile)
+            return
+        snapshot = re.fullmatch(r"/jobs/([0-9a-f]{32})/partial\.zip", path)
+        if snapshot:
+            with tempfile.TemporaryFile() as tmp:
+                try:
+                    partial_archive(ROOT / snapshot[1], tmp)
+                except ValueError as exc:
+                    return self.reply(409, {"error": str(exc)})
+                tmp.seek(0)
+                self.send_response(200)
+                self.send_header("Content-Type", "application/zip")
+                self.send_header("Cache-Control", "no-store")
+                self.send_header("Content-Disposition", 'attachment; filename="docking_progress.zip"')
+                self.end_headers()
+                shutil.copyfileobj(tmp, self.wfile)
+            return
         if path == "/":
             file, mime = APP / "index.html", "text/html; charset=utf-8"
         else:
@@ -250,6 +378,9 @@ class Handler(BaseHTTPRequestHandler):
             if not 0 < length <= 128 * 1024**2:
                 return self.reply(413, {"error":"Split this batch into smaller uploads (128 MiB limit)."})
             data = json.loads(self.rfile.read(length))
+            repeats = data.get("repeats", 3)
+            if type(repeats) is not int or repeats not in (1, 3):
+                raise ValueError("Choose 1 or 3 runs per ligand.")
             ligands = data["ligands"]
             if not data["target"].lower().endswith(".pdbqt") or not ligands or any(
                 not x["name"].lower().endswith((".mol2", ".sdf")) or not isinstance(x["text"], str) for x in ligands):
@@ -267,7 +398,11 @@ class Handler(BaseHTTPRequestHandler):
             job = uuid.uuid4().hex
             folder = ROOT / job
             folder.mkdir(parents=True)
-            status(folder, state="running", message="Preparing ligands", done=0, total=3*len(ligands))
+            status(folder, state="running", message="Preparing ligands", done=0, repeats=repeats, total=repeats*len(ligands))
+            data["seeds"] = random.SystemRandom().sample(range(1, 2147483647), repeats * len(ligands))
+            pending = folder / "input.tmp"
+            pending.write_text(json.dumps([data, config, selected]))
+            pending.replace(folder / "input.json")
             threading.Thread(target=run, args=(folder,data,config,selected)).start()
         except Exception:
             SLOTS.release()
@@ -277,4 +412,15 @@ class Handler(BaseHTTPRequestHandler):
 
 if __name__ == "__main__":
     print("Open http://localhost:8765", flush=True)
-    ThreadingHTTPServer((os.environ.get("DOCKBATCH_BIND","127.0.0.1"), 8765), Handler).serve_forever()
+    server = ThreadingHTTPServer((os.environ.get("DOCKBATCH_BIND","127.0.0.1"), 8765), Handler)
+    print(f"Automatic save folder: {ROOT}", flush=True)
+    for saved in sorted(ROOT.glob("*/input.json")):
+        folder = saved.parent
+        state = json.loads((folder / "state.json").read_text())
+        if state["state"] == "running":
+            data, config, selected = json.loads(saved.read_text())
+            SLOTS.acquire()
+            print(f"Resuming batch #{folder.name}", flush=True)
+            threading.Thread(target=run, args=(folder, data, config, selected)).start()
+            break
+    server.serve_forever()
