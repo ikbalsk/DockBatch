@@ -1,0 +1,66 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>DockBatch · Vina workspace</title>
+<style>
+*{box-sizing:border-box}body{margin:0;background:#f0f4f1;color:#152d28;font:16px/1.5 Inter,Arial,sans-serif}header{background:#123a33;color:white;padding:18px max(5vw,calc((100vw - 1040px)/2));display:flex;align-items:center;gap:12px}header b{font-size:21px;letter-spacing:-1px}header span{color:#c7ddd3;border-left:1px solid #628278;padding-left:14px;font-size:14px}main{max-width:1090px;margin:48px auto;padding:0 24px}h1{font-size:clamp(32px,5vw,52px);line-height:1.08;letter-spacing:-.06em;margin:0 0 12px}p{color:#4e655e;margin:0 0 24px}section{display:grid;grid-template-columns:1.55fr 1fr;gap:20px;align-items:start}form,aside{border-radius:16px;background:white;border:1px solid #d5dfda;padding:26px}h2{font-size:22px;margin:0 0 20px;letter-spacing:-.04em}label{display:block;font-weight:bold;margin:19px 0 6px}input,textarea{width:100%;background:#f6f8f6;color:inherit;font:inherit;border:1px solid #bccdc4;border-radius:8px;padding:11px}input::file-selector-button{border:0;background:#deebe3;border-radius:4px;padding:6px 10px;color:#143e31;margin-right:9px}textarea{resize:vertical;font-family:monospace}small{display:block;color:#536a5d;margin-top:5px}button,a{display:inline-block;border:0;border-radius:8px;background:#136653;color:white;padding:12px 20px;font:inherit;font-weight:bold;text-decoration:none;margin-top:18px;cursor:pointer}button:disabled{opacity:.55;cursor:wait}aside{background:#e7efe9}dl{margin:0}dl div{display:flex;justify-content:space-between;gap:10px;border-bottom:1px solid #c7d6cd;padding:9px 0}dd{margin:0;font-weight:bold}progress{width:100%;accent-color:#136653}#message{margin:14px 0 4px;overflow-wrap:anywhere}#grid{font:13px/1.6 monospace;white-space:pre-wrap}[hidden]{display:none}@media(max-width:720px){section{grid-template-columns:1fr}main{margin:28px auto}form,aside{padding:20px}}
+article{margin-top:24px;padding:24px;border-radius:16px;background:white}.scroll{overflow:auto;max-height:65vh}table{border-collapse:separate;border-spacing:0;font:14px/1.5 Inter,Arial,sans-serif;width:100%}th,td{padding:8px 10px;border-bottom:1px solid #d5dfda;text-align:right;white-space:nowrap;font-variant-numeric:tabular-nums}th{position:sticky;top:0;background:#e7efe9}th:first-child,td:first-child{text-align:left}
+</style></head><body><header><b>DockBatch</b><span>AutoDock Vina workspace</span></header>
+<main><h1>Batch docking</h1><p>Define a pocket and dock each ligand in three independently seeded runs.</p><section>
+<form id="form"><h2>Docking inputs</h2><label for="target">Target receptor</label><input id="target" type="file" accept=".pdbqt" required><small>One prepared rigid receptor in PDBQT format.</small>
+<label for="ligands">Ligand files</label><input id="ligands" type="file" accept=".mol2,.sdf" multiple required><small>Select SDF or 3D MOL2 files. Each molecule in a multi-record SDF is processed separately.</small>
+<label for="residues">Binding pocket residues</label><textarea id="residues" rows="3" required>PHE1, ASP47, TYR48, ASP54, GLN133, ASN135, TYR137, ASP140</textarea><small>Use A:PHE1 to specify chain A. Match the numbering in your receptor.</small>
+<button id="submit">Start docking</button></form>
+<aside><h2>Batch overview</h2><dl><div><dt>Files selected</dt><dd id="count">0</dd></div><div><dt>Planned runs</dt><dd id="runs">0</dd></div><div><dt>Exhaustiveness</dt><dd>8</dd></div><div><dt>Poses per run</dt><dd>Up to 9</dd></div></dl>
+<div id="grid"></div><p id="message" role="status">Ready for input.</p><progress id="progress" hidden></progress><a id="download" hidden>Download batch ZIP</a></aside></section><article id="affinities" hidden><h2>Binding affinities</h2><p>Vina scores in kcal/mol. Each row shows one independent run. Pose numbers follow the output PDBQT.</p><div class="scroll"><table><thead><tr id="head"></tr></thead><tbody id="scoreRows"></tbody></table></div></article></main>
+<script>
+const el=id=>document.getElementById(id);
+const msg=s=>{el('message').textContent=s};
+el('ligands').onchange=()=>{const n=el('ligands').files.length;el('count').textContent=n;el('runs').textContent=Array.from(el('ligands').files).some(f=>/\.sdf$/i.test(f.name))?'Counted on start':3*n};
+function setBusy(value){for(const id of ['target','ligands','residues','submit']) el(id).disabled=value}
+async function showAffinities(job){
+ const response=await fetch('/jobs/'+job+'/affinities.json');
+ if(response.status===404)return;
+ if(!response.ok)throw Error('Could not load the affinity table. The ZIP includes the CSV.');
+ const rows=await response.json();
+ const modes=rows.reduce((n,r)=>Math.max(n,r.scores.length),0);
+ const heads=['Ligand','File ID','Run','Best',...Array.from({length:modes},(_,i)=>'Pose '+(i+1)),'Status'];
+ const add=(row,tag,value)=>{const c=document.createElement(tag);c.textContent=value;row.append(c)};
+ el('head').replaceChildren();el('scoreRows').replaceChildren();
+ for(const title of heads)add(el('head'),'th',title);
+ for(const r of rows){
+  const tr=document.createElement('tr');
+  const values=[r.ligand,r.file_id,r.run,r.scores.length?Math.min(...r.scores).toFixed(3):'—'];
+  for(let i=0;i<modes;i++)values.push(r.scores[i]?.toFixed(3)??'—');
+  for(const v of [...values,r.error||'OK'])add(tr,'td',v);
+  el('scoreRows').append(tr)
+ }
+ el('affinities').hidden=false
+}
+async function watch(job){
+ setBusy(true);
+ try {
+  const response=await fetch('/jobs/'+job+'/state.json',{cache:'no-store'});
+  if(!response.ok) throw Error('Batch status is unavailable. Check the backend and refresh.');
+  const state=await response.json();msg(state.message);
+  el('progress').hidden=!state.total;el('progress').max=state.total||1;el('progress').value=state.done||0;
+  if(state.total)el('runs').textContent=state.total;
+  if(state.state==='running'){setTimeout(()=>watch(job),1200);return}
+  if(state.state==='finished'){el('download').href='/jobs/'+job+'/batch.zip';el('download').hidden=false;await showAffinities(job)}
+ }catch(err){msg(err.message)}
+ setBusy(false)
+}
+el('form').onsubmit=async event=>{
+ event.preventDefault();el('affinities').hidden=true;setBusy(true);el('download').hidden=true;el('progress').hidden=true;el('grid').textContent='';msg('Reading input files…');
+ try{
+  const target=el('target').files[0], ligands=[];
+  for(const f of el('ligands').files) ligands.push({name:f.name,text:await f.text()});
+  const response=await fetch('/jobs',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({target:target.name,receptor:await target.text(),residues:el('residues').value,ligands})});
+  const data=await response.json();if(!response.ok)throw Error(data.error);
+  const axes=key=>['x','y','z'].map(a=>data.box[key+'_'+a]).join(', ');
+  el('grid').textContent='\nCenter (Å)  '+axes('center')+'\nSize (Å)    '+axes('size');
+  location.hash=data.job;await watch(data.job);
+ }catch(err){msg(err.message);setBusy(false)}
+};
+if(location.protocol==='file:'){setBusy(true);msg('Run python3 app.py in Codespaces and open port 8765.')}
+else if(/^#[a-f0-9]{32}$/.test(location.hash))watch(location.hash.slice(1));
+</script></body></html>
